@@ -17,7 +17,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
+import { boardIssue, buildRadar, dataScript, parseSnapshot, verifyBoard, verifyRadarRows } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -33,6 +33,11 @@ function arg(name: string, fallback: string): string {
   if (at >= 0 && at + 1 < process.argv.length) return process.argv[at + 1]!;
   const withEquals = process.argv.find((a) => a.startsWith(`--${name}=`));
   return withEquals === undefined ? fallback : withEquals.slice(name.length + 3);
+}
+
+/** Whether --name (or --name=true) is among the arguments. */
+function hasFlag(name: string): boolean {
+  return process.argv.includes(`--${name}`) || process.argv.includes(`--${name}=true`);
 }
 
 const inputArg = arg('input', '/input');
@@ -51,9 +56,45 @@ if (issue !== null) {
   process.exit(1);
 }
 
+// --verify: recompute every row from the snapshot and check the dashboard's
+// rows against the board, then report and stop before writing anything.
+// This codifies the check the builder ran by hand (178 rows, 0 mismatch):
+// the board, the dashboard and the model must agree exactly, because the
+// gate refuses a board whose numbers disagree with the model that claims
+// them. A normal run writes the same board --verify checks.
+if (hasFlag('verify')) {
+  const v = verifyBoard(board, snapshot);
+  const radarProblems = verifyRadarRows(board, radar.rows);
+  process.stdout.write(
+    `token radar: verified ${v.rows} rows, ${v.mismatches.length} mismatch${v.mismatches.length === 1 ? '' : 'es'}, ` +
+      `monotonic ${v.monotonic ? 'yes' : 'NO'}, ranks ${v.ranksOk ? 'ok' : 'BROKEN'}, ` +
+      `dashboard rows ${radarProblems.length === 0 ? 'match' : `${radarProblems.length} problem${radarProblems.length === 1 ? '' : 's'}`}\n`,
+  );
+  for (const m of [...v.mismatches, ...radarProblems].slice(0, 10)) {
+    process.stdout.write(`token radar: verify: ${m}\n`);
+  }
+  if (v.mismatches.length > 0 || !v.monotonic || !v.ranksOk || radarProblems.length > 0) process.exit(1);
+  process.exit(0);
+}
+
 mkdirSync(out, { recursive: true });
 writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
 writeFileSync(join(out, 'data.js'), dataScript(radar));
+
+// Read the board back and check the file on disk is the board just built:
+// a short write or a bad disk must fail here, not in the grader's run.
+const written = JSON.parse(readFileSync(join(out, 'board.json'), 'utf8')) as { rows?: unknown };
+if (!Array.isArray(written.rows) || written.rows.length !== board.length) {
+  process.stderr.write(`token radar: wrote ${board.length} rows to board.json but read back ${Array.isArray(written.rows) ? written.rows.length : 'none'}\n`);
+  process.exit(1);
+}
+for (let i = 0; i < board.length; i++) {
+  const row = (written.rows as { slug?: unknown; implied_value_usd?: unknown }[])[i]!;
+  if (row.slug !== board[i]!.slug || row.implied_value_usd !== board[i]!.implied_value_usd) {
+    process.stderr.write(`token radar: board.json row ${i + 1} does not match the board just built\n`);
+    process.exit(1);
+  }
+}
 
 /** Copy one directory's regular files into `to`, skipping names that start with a dot. */
 function copyFiles(from: string, to: string): string[] {

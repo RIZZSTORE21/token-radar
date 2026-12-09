@@ -601,6 +601,102 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
   return null;
 }
 
+/** What re-verifying a board against its snapshot found. */
+export interface BoardVerification {
+  /** Rows checked. */
+  rows: number;
+  /** One line per row whose carried numbers the model does not reproduce. */
+  mismatches: string[];
+  /** Whether implied values never rise down the ranks. */
+  monotonic: boolean;
+  /** Whether every row's rank runs 1..n in order. */
+  ranksOk: boolean;
+}
+
+/**
+ * Re-verify a board against the snapshot it was scored from: recompute
+ * every row's implied value and every rounded model multiplier from the
+ * snapshot's own figures and compare with what the board carries. This is
+ * the same arithmetic the dashboard runs in the page when it checks a row
+ * against board.json, written as a function so `--verify` and the tests can
+ * run it without a browser: the board, the dashboard and the model must
+ * agree exactly, because the gate refuses a board whose numbers disagree
+ * with the model that claims them.
+ */
+export function verifyBoard(
+  board: BoardRow[],
+  snapshot: Snapshot,
+  model: ModelConstants = MODEL,
+): BoardVerification {
+  const calib = calibrateMultiples(snapshot, model);
+  const index = bySlug(snapshot.protocols);
+  const mismatches: string[] = [];
+  for (const row of board) {
+    const p = index.get(row.slug);
+    if (p === undefined) {
+      mismatches.push(`${row.slug}: not in the snapshot, so no recomputation is possible`);
+      continue;
+    }
+    const v = impliedValue(p, snapshot.as_of, calib, model);
+    if (v.implied !== row.implied_value_usd) {
+      mismatches.push(`${row.slug}: board carries $${row.implied_value_usd} but the model recomputes $${v.implied}`);
+    }
+    if (round4(v.multiple) !== row.model.base_multiple) {
+      mismatches.push(`${row.slug}: board carries multiple ${row.model.base_multiple} but the model recomputes ${round4(v.multiple)}`);
+    }
+    if (v.growthPct !== row.model.growth_pct) {
+      mismatches.push(`${row.slug}: board carries growth ${row.model.growth_pct}% but the model recomputes ${v.growthPct}%`);
+    }
+    if (round4(v.growthMult) !== row.model.growth_multiplier) {
+      mismatches.push(`${row.slug}: board carries growth multiplier ${row.model.growth_multiplier} but the model recomputes ${round4(v.growthMult)}`);
+    }
+    if (round4(v.maturityMult) !== row.model.maturity_multiplier) {
+      mismatches.push(`${row.slug}: board carries maturity multiplier ${row.model.maturity_multiplier} but the model recomputes ${round4(v.maturityMult)}`);
+    }
+    if (round4(v.chainMult) !== row.model.chain_multiplier) {
+      mismatches.push(`${row.slug}: board carries chain multiplier ${row.model.chain_multiplier} but the model recomputes ${round4(v.chainMult)}`);
+    }
+    if (v.age !== row.age_days) {
+      mismatches.push(`${row.slug}: board carries age ${row.age_days} days but the model recomputes ${v.age}`);
+    }
+  }
+  let monotonic = true;
+  for (let i = 1; i < board.length; i++) {
+    if (board[i]!.implied_value_usd > board[i - 1]!.implied_value_usd) monotonic = false;
+  }
+  let ranksOk = true;
+  for (let i = 0; i < board.length; i++) {
+    if (board[i]!.rank !== i + 1) ranksOk = false;
+  }
+  return { rows: board.length, mismatches, monotonic, ranksOk };
+}
+
+/**
+ * Check the dashboard's compact rows against the board they render: same
+ * rank, slug and implied value in the same order, so the page can never
+ * show a row the board does not carry. Returns one line per disagreement.
+ */
+export function verifyRadarRows(board: BoardRow[], rows: RadarRow[]): string[] {
+  const problems: string[] = [];
+  if (rows.length !== board.length) {
+    problems.push(`the dashboard carries ${rows.length} rows for a board of ${board.length}`);
+  }
+  const n = Math.min(rows.length, board.length);
+  for (let i = 0; i < n; i++) {
+    const b = board[i]!;
+    const r = rows[i]!;
+    if (r.rank !== b.rank) problems.push(`row ${i + 1}: dashboard rank ${r.rank} but the board says ${b.rank}`);
+    if (r.slug !== b.slug) problems.push(`row ${i + 1}: dashboard slug ${r.slug} but the board says ${b.slug}`);
+    if (r.implied_value_usd !== b.implied_value_usd) {
+      problems.push(`row ${i + 1} (${b.slug}): dashboard shows $${r.implied_value_usd} but the board says $${b.implied_value_usd}`);
+    }
+    if (r.base_multiple !== b.model.base_multiple) {
+      problems.push(`row ${i + 1} (${b.slug}): dashboard multiple ${r.base_multiple} but the board says ${b.model.base_multiple}`);
+    }
+  }
+  return problems;
+}
+
 /** A compact data.js: the dashboard's whole dataset as one script, no fetch and no network. */
 export function dataScript(radar: RadarData): string {
   return `window.RADAR=${JSON.stringify(radar)};\n`;
